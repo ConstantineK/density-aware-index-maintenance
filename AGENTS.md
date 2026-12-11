@@ -23,7 +23,8 @@ Strongly prefer a small Mermaid diagram or another visual GitHub renders inline.
 
 ## Documentation and regression tests
 
-- Give each test a short name that describes the behavior it protects. Update the [test catalog](tests/README.md#test-catalog) when adding, renaming, or removing a test. Group related tests if the list grows, and explain individual cases where the setup or assertion protects a distinct concern.
+- Give each test a short name that describes the behavior it protects. Use subtests to identify the options or fixture row at fault. Make failures explain the expected behavior and identify the SQL or fixture to check. Distinguish a fixture that missed its preconditions from a procedure that returned the wrong outcome.
+- Update the [test catalog](tests/README.md#test-catalog) when adding, renaming, or removing a test. Group related tests if the list grows, and explain individual cases where the setup or assertion protects a distinct concern.
 
 - Review every example and use case in the root README and any added documentation. Run executable examples directly from the docs against staged data and assert their results. Verify worked calculations and prose-described variants against the shipped behavior. Update tests and docs alongside a changed contract. Document any scenario that requires infrastructure outside standalone CI.
 - Extend the parameter matrix when a choice changes filtering, physical collection, candidate selection or output shape. Prefer a full cross-product of interacting choices and targeted tests for independent boundaries. Exercise default, explicit, NULL and invalid values where applicable, including empty scopes and combinations that exclude all index partitions but still report statistics.

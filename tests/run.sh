@@ -28,4 +28,4 @@ container=$("$runtime" run --detach --publish 127.0.0.1::1433 \
     --env ACCEPT_EULA=Y --env MSSQL_PID=Developer --env MSSQL_SA_PASSWORD "$image")
 binding=$("$runtime" port "$container" 1433/tcp)
 export AIM_SQL_PORT=${binding##*:}
-"$python" -B test_assessment.py
+"$python" -B test_assessment.py "$@"

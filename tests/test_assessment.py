@@ -1,3 +1,9 @@
+"""Exercise the installed procedure against SQL Server using synthetic fixtures.
+
+The README examples cover the public entry points. The matrix checks option
+interactions, while named scenarios focus on one decision or caller concern at a time.
+"""
+
 import math
 import os
 import re
@@ -13,6 +19,7 @@ import pymssql
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSESS = "EXEC DBMaintenance.dbo.AssessIndexMaintenance @DBName = N'YourDatabase'"
+ASSESS_BEHAVIOR = ASSESS.replace("YourDatabase", "BehaviorScenarios")
 STATS_ACTION = "REVIEW STATISTICS UPDATE"
 
 
@@ -27,19 +34,28 @@ def connect(database):
 def query(connection, sql):
     """Preserve empty result sets and consume every set before returning."""
     results = []
-    with connection.cursor() as cursor:
-        cursor.execute(sql)
-        while True:
-            if cursor.description is not None:
-                results.append(cursor.fetchall())
-            if not cursor.nextset():
-                return results
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(sql)
+            while True:
+                if cursor.description is not None:
+                    results.append(cursor.fetchall())
+                if not cursor.nextset():
+                    return results
+    except pymssql.Error as error:
+        error.add_note(f"SQL submitted by the test:\n{sql.strip()}")
+        raise
 
 
 def run_script(connection, path):
-    for batch in re.split(r"(?im)^GO[ \t]*$", path.read_text(encoding="utf-8-sig")):
+    batches = re.split(r"(?im)^GO[ \t]*$", path.read_text(encoding="utf-8-sig"))
+    for number, batch in enumerate(batches, start=1):
         if batch.strip():
-            query(connection, batch)
+            try:
+                query(connection, batch)
+            except pymssql.Error as error:
+                raise RuntimeError(f"{path.relative_to(ROOT)}, SQL batch {number} failed. "
+                                   "Check the SQL Server error above and the batch after GO.") from error
 
 
 class AssessmentTests(unittest.TestCase):
@@ -50,12 +66,15 @@ class AssessmentTests(unittest.TestCase):
             try:
                 connection = connect("master")
                 break
-            except pymssql.OperationalError:
+            except pymssql.OperationalError as error:
                 if time.monotonic() >= deadline:
+                    error.add_note("Setup could not log in to the disposable SQL Server within "
+                                   "120 seconds. Check the container startup logs below.")
                     raise
                 time.sleep(2)
         with closing(connection):
             run_script(connection, ROOT / "tests/setup.sql")
+            run_script(connection, ROOT / "tests/behavior-scenarios.sql")
         with closing(connect("DBMaintenance")) as admin:
             run_script(admin, ROOT / "dbo.AssessIndexMaintenance.sql")
 
@@ -67,33 +86,68 @@ class AssessmentTests(unittest.TestCase):
         return query(self.connection, statement)
 
     def assert_stale_stats_candidate(self, actions):
-        self.assertFalse(any(row["TableName"] == "OrderNotes" for row in actions))
-        [action] = [row for row in actions if row["ObjectName"] == "Orders_Status"]
+        self.assertFalse(any(row["TableName"] == "OrderNotes" for row in actions),
+                         "The clean OrderNotes heap statistics should not need maintenance.")
+        matches = [row for row in actions if row["ObjectName"] == "Orders_Status"]
+        self.assertEqual(len(matches), 1,
+                         "Expected one Orders_Status candidate from tests/setup.sql "
+                         f"after 1,200 changes to its leading column. Candidates: {actions!r}")
+        [action] = matches
         self.assertEqual(action["Action"], STATS_ACTION)
         self.assertEqual(action["ObjectType"], "STATISTICS")
         self.assertEqual(action["StatsModifications"], 1200)
         self.assertEqual(action["StatsModificationPct"], Decimal("50.00"))
         for column in ("PotentialMiB", "PotentialReductionPct", "partition_number"):
-            self.assertIsNone(action[column])
+            self.assertIsNone(action[column], f"Statistics candidates should leave {column} NULL.")
 
     def test_readme_examples(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        expected_modes = ("default", "candidates", "table", "metadata", "ag")
-        examples = re.findall(r"(?ms)^```sql[ \t]*\n(.*?)^```[ \t]*$", readme)
-        self.assertEqual(len(examples), len(expected_modes))
-        for mode, example in zip(expected_modes, examples):
-            with self.subTest(example=mode):
+        modes_by_heading = {
+            "Getting started": "default",
+            "Just show me what needs attention": "candidates",
+            "Assess a specific table or index": "table",
+            "Skip physical inspection": "metadata",
+            "Assess a readable Availability Group secondary": "ag",
+        }
+        heading = ""
+        examples = {}
+        tokens = re.finditer(
+            r"(?ms)^#{1,6}[ \t]+(?P<heading>[^\n]+)$|"
+            r"^```(?P<language>[^\n]*)\n(?P<body>.*?)^```[ \t]*$",
+            readme,
+        )
+        for token in tokens:
+            if token["heading"] is not None:
+                heading = token["heading"].strip()
+            elif token["language"].strip().lower() == "sql":
+                self.assertNotIn(heading, examples,
+                                 f"README.md section '{heading}' contains multiple SQL examples. "
+                                 "Give each example its own section and expectation.")
+                examples[heading] = token["body"]
+        self.assertCountEqual(examples.keys(), modes_by_heading.keys(),
+                              "README.md SQL examples and test expectations differ. "
+                              "Map each example heading to its expected behavior or an explicit skip.")
+        for heading, example in examples.items():
+            mode = modes_by_heading[heading]
+            with self.subTest(section=heading):
                 if mode == "ag":
                     self.assertRegex(example, r"@AllowReadableSecondary\s*=\s*1")
                     self.skipTest("Requires a readable AG secondary")
 
                 results = self.sql(example)
+                expected_sets = 1 if mode == "candidates" else 4
+                self.assertEqual(len(results), expected_sets,
+                                 f"README.md section '{heading}' returned the wrong number of reports.")
                 if mode == "candidates":
                     [actions] = results
                     self.assert_stale_stats_candidate(actions)
                     continue
 
-                [[coverage], [index], stats, actions] = results
+                coverage_rows, indexes, stats, actions = results
+                self.assertEqual(len(coverage_rows), 1, "Expected one collection coverage row.")
+                self.assertEqual(len(indexes), 1,
+                                 "Only PK_Orders clears the staged fixture's default page minimum.")
+                [coverage], [index] = coverage_rows, indexes
                 self.assertEqual(coverage["DatabaseName"], "YourDatabase")
                 self.assertEqual(coverage["ReplicaRole"], "NOT IN AG")
                 self.assertEqual(coverage["MinLeafPages"], 1000)
@@ -136,7 +190,8 @@ class AssessmentTests(unittest.TestCase):
         for column in ("InventoryPartitions", "EligiblePartitions", "SelectedPartitions",
                        "MeasuredPartitions", "MissingMeasurements"):
             self.assertEqual(coverage[column], 0)
-        self.assertEqual((indexes, stats, actions), ([], [], []))
+        self.assertEqual((indexes, stats, actions), ([], [], []),
+                         "An unmatched schema should keep all three detail reports empty.")
 
     def test_redeployment_alters_existing_procedure(self):
         metadata = """
@@ -147,7 +202,8 @@ class AssessmentTests(unittest.TestCase):
         try:
             self.sql("ALTER PROCEDURE dbo.AssessIndexMaintenance AS SELECT -1 AS Stub;")
             run_script(self.connection, ROOT / "dbo.AssessIndexMaintenance.sql")
-            self.assertEqual(self.sql(metadata), [[original]])
+            self.assertEqual(self.sql(metadata), [[original]],
+                             "Redeployment should restore the definition on the existing object.")
             self.assert_stale_stats_candidate(self.sql(ASSESS + ", @OutputMode = 2;")[0])
         finally:
             run_script(self.connection, ROOT / "dbo.AssessIndexMaintenance.sql")
@@ -173,7 +229,12 @@ class AssessmentTests(unittest.TestCase):
         )
         self.assertEqual(coverage["InventoryPartitions"], 1)
         self.assertEqual(index["IndexName"], "IX_Orders_StatusCode")
-        self.assertEqual(filtered_stats, stats)
+        stats_identity = ("SchemaName", "TableName", "StatsName", "LeadingColumn")
+        self.assertCountEqual(
+            [tuple(row[column] for column in stats_identity) for row in filtered_stats],
+            [tuple(row[column] for column in stats_identity) for row in stats],
+            "An index-name filter should narrow physical assessment while preserving statistics scope.",
+        )
 
     def test_density_estimates(self):
         [[coverage], [index], _, _] = self.sql(ASSESS + ", @ScanMode = 'DETAILED';")
@@ -192,7 +253,8 @@ class AssessmentTests(unittest.TestCase):
             pages = measured["page_count"]
             expected = max(0, pages - math.ceil(pages * measured["density"] / index[target]))
             self.assertGreater(expected, 0)
-            self.assertEqual(index[savings], expected)
+            self.assertEqual(index[savings], expected,
+                             f"{savings} must use {target}, round required pages up, and clamp savings.")
         additional_pages = index["PotentialLeafPages"] - index["ReservePotentialLeafPages"]
         self.assertGreater(additional_pages, 0)
         self.assertEqual(index["AdditionalPotentialMiB"],
@@ -202,6 +264,87 @@ class AssessmentTests(unittest.TestCase):
         [_, [clamped], _, _] = self.sql(ASSESS + ", @TargetDensity = 1;")
         self.assertEqual(clamped["PotentialLeafPages"], 0)
         self.assertEqual(clamped["ReservePotentialLeafPages"], 0)
+
+    def test_density_and_fill_factor_actions_use_distinct_savings(self):
+        _, indexes, _, actions = self.sql(
+            ASSESS_BEHAVIOR + ", @TableName = N'SparsePages', @ScanMode = 'DETAILED';"
+        )
+        self.assertEqual(len(indexes), 1, "Expected one clustered index from the SparsePages fixture.")
+        [index] = indexes
+        self.assertEqual(index["EffectiveFillFactor"], 20,
+                         "Check the fill factor on PK_SparsePages in behavior-scenarios.sql.")
+        fragmentation_candidate = index["Fragmentation"] >= 30 and (index["range_scan_count"] or 0) > 0
+        self.assertFalse(fragmentation_candidate,
+                         "SparsePages must qualify through density alone. Check its measured "
+                         f"fragmentation ({index['Fragmentation']}%) and range-scan counter.")
+        reserve = index["ReservePotentialLeafPages"]
+        extra = index["PotentialLeafPages"] - reserve
+        expected = {
+            "REVIEW INDEX MAINTENANCE": (reserve, index["ReservePotentialLeafMiB"]),
+            "REVIEW FILL FACTOR": (extra, index["AdditionalPotentialMiB"]),
+        }
+        for action, (pages, _) in expected.items():
+            with self.subTest(action=action):
+                self.assertGreaterEqual(pages, 128 * 128,
+                                        "SparsePages must clear 128 MiB. Check leaf pages and density.")
+        self.assertCountEqual(
+            [(row["ObjectName"], row["ObjectType"], row["Action"]) for row in actions],
+            [("PK_SparsePages", "INDEX", action) for action in expected],
+            "An index qualifying under both density rules should produce one candidate per action.",
+        )
+        for row in actions:
+            with self.subTest(action=row["Action"]):
+                pages, mib = expected[row["Action"]]
+                percentage = (Decimal(100 * pages) / index["LeafPages"]).quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_UP,
+                )
+                self.assertEqual(row["PotentialMiB"], mib,
+                                 "Index review shows reserve-aware savings. "
+                                 "Fill-factor review shows additional savings.")
+                self.assertEqual(row["PotentialReductionPct"], percentage,
+                                 "Both action percentages use measured leaf pages as the denominator.")
+
+    def test_statistics_candidate_thresholds(self):
+        cases = (
+            ("StatsBoundaries", "BelowCount", 999, "9.99", False),
+            ("StatsBoundaries", "AtCount", 1000, "10.00", True),
+            ("StatsPercent", "BelowPercent", 1248, "4.99", False),
+            ("StatsPercent", "AtPercent", 1250, "5.00", True),
+            ("StatsOverride", "BelowOverride", 99999, "4.76", False),
+            ("StatsOverride", "AtOverride", 100000, "4.76", True),
+        )
+        _, _, stats, actions = self.sql(ASSESS_BEHAVIOR + ", @IncludePhysicalStats = 0;")
+        observed = {(row["TableName"], row["StatsName"]): row for row in stats}
+        candidates = [(row["TableName"], row["ObjectName"]) for row in actions
+                      if row["Action"] == STATS_ACTION]
+        for table, name, count, percentage, expected in cases:
+            with self.subTest(table=table, statistic=name):
+                self.assertIn((table, name), observed,
+                              "Expected user-created statistics from behavior-scenarios.sql.")
+                row = observed[(table, name)]
+                self.assertEqual((row["StatsModifications"], row["StatsModificationPct"]),
+                                 (count, Decimal(percentage)),
+                                 "Check the fixture's baseline row count and leading-column updates.")
+                self.assertEqual(candidates.count((table, name)), int(expected),
+                                 f"Expected {'one' if expected else 'no'} statistics candidate "
+                                 f"for {count:,} modifications at {percentage}%. "
+                                 "Check the README screening criteria.")
+
+    def test_partition_cap_selects_largest_partition(self):
+        scope = (ASSESS_BEHAVIOR + ", @TableName = N'PartitionedOrders',"
+                 " @MinLeafPages = 1, @IncludePhysicalStats = 0")
+        _, inventory, _, _ = self.sql(scope + ", @MaxPartitions = NULL;")
+        self.assertCountEqual([row["partition_number"] for row in inventory], [1, 2],
+                              "Without a cap, both nonempty partitions of the same index should appear.")
+        self.assertEqual({row["IndexName"] for row in inventory}, {"PK_PartitionedOrders"})
+        pages = {row["partition_number"]: row["MetadataLeafPages"] for row in inventory}
+        self.assertGreater(pages[2], pages[1],
+                           "The fixture must have more leaf pages in partition 2 than partition 1.")
+        [[coverage], selected, _, _] = self.sql(scope + ", @MaxPartitions = 1;")
+        self.assertEqual(coverage["EligiblePartitions"], 2,
+                         "The partition cap limits selection, leaving both partitions eligible.")
+        self.assertEqual([row["partition_number"] for row in selected], [2],
+                         "A cap of one should select the largest partition by metadata leaf pages.")
 
     def create_action_output(self):
         self.sql("""
@@ -227,11 +370,13 @@ class AssessmentTests(unittest.TestCase):
         [expected] = self.sql(ASSESS + options + "2;")
         self.assert_stale_stats_candidate(expected)
         for _ in range(2):
-            self.assertEqual(self.sql(ASSESS + options + "1;"), [])
+            self.assertEqual(self.sql(ASSESS + options + "1;"), [],
+                             "Mode 1 should append without emitting a result set.")
         [rows] = self.sql("SELECT * FROM #AIMActionOutput;")
-        self.assertEqual(sum(row["ObjectName"] == "caller sentinel" for row in rows), 1)
+        self.assertEqual(sum(row["ObjectName"] == "caller sentinel" for row in rows), 1,
+                         "Mode 1 must preserve the original row in the caller's table.")
         self.assertCountEqual([row for row in rows if row["ObjectName"] != "caller sentinel"],
-                              expected * 2)
+                              expected * 2, "Two mode 1 calls should append two copies of the candidates.")
 
     def test_parameter_matrix(self):
         all_indexes = ("PK_Orders", "IX_Orders_StatusCode", "PK_ArchiveOrders")
@@ -260,27 +405,32 @@ class AssessmentTests(unittest.TestCase):
                 selected = eligible if limit == "NULL" else eligible[:1]
                 results = self.sql(ASSESS + options)
                 if output == 0:
+                    self.assertEqual(len(results), 4,
+                                     "Mode 0 should return coverage, indexes, statistics, and candidates.")
                     [[coverage], indexes, stats, actions] = results
                     self.assertEqual(coverage["InventoryPartitions"], len(inventory))
                     self.assertEqual(coverage["EligiblePartitions"], len(eligible))
                     self.assertEqual(coverage["SelectedPartitions"], len(selected))
                     self.assertEqual(coverage["MeasuredPartitions"], len(selected) if physical else 0)
                     self.assertEqual(coverage["ScanModeRequested"], scan if physical else None)
-                    self.assertCountEqual([row["IndexName"] for row in indexes], selected)
-                    self.assertEqual({(row["SchemaName"], row["TableName"]) for row in stats}, stats_scope)
+                    self.assertCountEqual([row["IndexName"] for row in indexes], selected,
+                                          "Expected fixture indexes after filtering and applying the cap.")
+                    self.assertEqual({(row["SchemaName"], row["TableName"]) for row in stats}, stats_scope,
+                                     "Statistics scope depends on schema and table filters.")
                     for row in indexes:
                         self.assertEqual(row["PhysicalStatsStatus"],
                                          "COLLECTED" if physical else "NOT REQUESTED")
                 elif output == 1:
-                    self.assertEqual(results, [])
+                    self.assertEqual(results, [], "Mode 1 returns candidates through #AIMActionOutput.")
                     [actions] = self.sql("SELECT * FROM #AIMActionOutput; DELETE #AIMActionOutput;")
                 else:
+                    self.assertEqual(len(results), 1, "Mode 2 should return only candidates.")
                     [actions] = results
 
                 if ("dbo", "Orders") in stats_scope:
                     self.assert_stale_stats_candidate(actions)
                 else:
-                    self.assertEqual(actions, [])
+                    self.assertEqual(actions, [], "This fixture scope has no review candidates.")
                 for action in actions:
                     if action["ObjectType"] == "INDEX":
                         self.assertEqual(physical, 1)
@@ -320,7 +470,9 @@ class AssessmentTests(unittest.TestCase):
             with self.subTest(statement=statement), closing(connect("DBMaintenance")) as session:
                 with self.assertRaises(pymssql.Error) as error:
                     query(session, statement)
-                self.assertEqual(error.exception.args[0], number)
+                self.assertEqual(error.exception.args[0], number,
+                                 f"Expected SQL Server error {number} for this rejected call. "
+                                 f"Server reported: {error.exception}")
 
     def test_caller_temp_table_is_preserved(self):
         self.sql("""
@@ -380,8 +532,27 @@ class AssessmentTests(unittest.TestCase):
             ("PK_ScenarioOrders", "REVIEW INDEX MAINTENANCE"),
             ("PK_ScenarioOrders", STATS_ACTION),
             ("Scenario_Status", STATS_ACTION),
-        ])
-        self.assertEqual(self.sql(snapshot), before)
+        ], "Before maintenance, expect one fragmentation candidate and two stale statistics.")
+
+        # Compare the recommendation and savings. DMV counters can change
+        # between calls even when the assessment reaches the same conclusion.
+        fields = ("SchemaName", "TableName", "ObjectName", "ObjectType",
+                  "partition_number", "Action", "PotentialMiB", "PotentialReductionPct")
+        expected = [tuple(row[field] for field in fields) for row in actions]
+        self.create_action_output()
+        for mode in (1, 2):
+            with self.subTest(output_mode=mode):
+                results = self.sql(assess.rstrip(";") + f", @OutputMode = {mode};")
+                if mode == 1:
+                    self.assertEqual(results, [], "Append mode should emit no result sets.")
+                    results = self.sql("SELECT * FROM #AIMActionOutput;")
+                self.assertEqual(len(results), 1, "Expected one source of candidate rows.")
+                [candidate_rows] = results
+                self.assertCountEqual([tuple(row[field] for field in fields) for row in candidate_rows],
+                                      expected, f"Mode {mode} should deliver the same candidates as mode 0.")
+        for label, actual, original in zip(("table data", "index metadata", "statistics state"),
+                                           self.sql(snapshot), before):
+            self.assertEqual(actual, original, f"Assessment changed {label} before maintenance.")
 
         # The test, acting as the DBA, applies maintenance between assessments.
         self.sql("""
@@ -389,13 +560,16 @@ class AssessmentTests(unittest.TestCase):
             UPDATE STATISTICS dbo.Orders WITH FULLSCAN;
         """)
         after = self.sql(snapshot)
-        self.assertEqual(after[0], before[0])
+        self.assertEqual(after[0], before[0], "The fixture's repair should preserve table data.")
         [_, [index], stats, actions] = self.sql(assess)
         self.assertLess(index["Fragmentation"], 30)
         self.assertTrue(all(row["StatsRows"] == 4000 for row in stats))
         self.assertTrue(all(row["StatsModifications"] == 0 for row in stats))
-        self.assertEqual(actions, [])
-        self.assertEqual(self.sql(snapshot), after)
+        self.assertEqual(actions, [],
+                         "After the rebuild and fullscan stats refresh, no candidates should remain.")
+        for label, actual, original in zip(("table data", "index metadata", "statistics state"),
+                                           self.sql(snapshot), after):
+            self.assertEqual(actual, original, f"Assessment changed {label} after maintenance.")
 
 
 if __name__ == "__main__":
