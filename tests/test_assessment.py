@@ -573,4 +573,9 @@ class AssessmentTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        from github_summary import SummaryRunner
+
+        unittest.main(verbosity=2, testRunner=SummaryRunner)
+    else:
+        unittest.main(verbosity=2)

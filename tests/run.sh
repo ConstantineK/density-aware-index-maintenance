@@ -8,6 +8,11 @@ work_dir=$(mktemp -d)
 container=
 cleanup() {
     local status=$?
+    if (( status != 0 )) && [[ -n "${GITHUB_STEP_SUMMARY:-}" && ! -s "$GITHUB_STEP_SUMMARY" ]]; then
+        printf '%s\n' '## SQL Server integration tests' '' \
+            '**Failed before test results were available.** Open **Run SQL Server integration tests** for setup and server logs.' \
+            >> "$GITHUB_STEP_SUMMARY" || true
+    fi
     if [[ -n "$container" ]]; then
         if (( status != 0 )); then
             "$runtime" logs --tail 100 "$container" >&2 || true

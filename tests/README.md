@@ -63,6 +63,7 @@ flowchart TD
 - Start with the named test and assertion. Matrix failures name the parameter combination. Threshold failures name the table and statistic, the measured boundary, and the expected decision.
 - When a fixture precondition fails, check the referenced fixture SQL and its measurements. When the preconditions pass and the candidate result differs, check the procedure against the README rule.
 - A failed SQL batch reports the fixture file and batch number along with the SQL Server error and submitted SQL. If setup fails before a SQL batch runs, check image download, startup, or login output. The runner prints recent SQL Server logs when it has a container to inspect.
+- In GitHub Actions, open the workflow run's **Summary** tab for test outcomes, timings, skipped examples, and failure locations. Open **Run SQL Server integration tests** in the job for full diagnostics.
 
 ## Availability Groups
 
