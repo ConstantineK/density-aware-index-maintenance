@@ -5,6 +5,7 @@ import time
 import unittest
 from contextlib import closing
 from decimal import ROUND_HALF_UP, Decimal
+from itertools import product
 from pathlib import Path
 
 import pymssql
@@ -202,7 +203,7 @@ class AssessmentTests(unittest.TestCase):
         self.assertEqual(clamped["PotentialLeafPages"], 0)
         self.assertEqual(clamped["ReservePotentialLeafPages"], 0)
 
-    def test_output_mode_appends(self):
+    def create_action_output(self):
         self.sql("""
             CREATE TABLE #AIMActionOutput (
                 ServerName nvarchar(128), DatabaseName sysname, SchemaName sysname,
@@ -214,6 +215,11 @@ class AssessmentTests(unittest.TestCase):
                 StatsModificationPct decimal(28,2), StatsNoRecompute bit,
                 object_id int, IndexOrStatsID int
             );
+        """)
+
+    def test_output_mode_appends(self):
+        self.create_action_output()
+        self.sql("""
             INSERT #AIMActionOutput (DatabaseName, SchemaName, TableName, ObjectName)
             VALUES (N'YourDatabase', N'dbo', N'Orders', N'caller sentinel');
         """)
@@ -227,13 +233,84 @@ class AssessmentTests(unittest.TestCase):
         self.assertCountEqual([row for row in rows if row["ObjectName"] != "caller sentinel"],
                               expected * 2)
 
+    def test_parameter_matrix(self):
+        all_indexes = ("PK_Orders", "IX_Orders_StatusCode", "PK_ArchiveOrders")
+        all_tables = {("dbo", "Orders"), ("dbo", "OrderNotes"), ("archive", "Orders")}
+        scopes = (
+            ("", all_indexes, all_tables),
+            (", @SchemaName = N'archive'", ("PK_ArchiveOrders",), {("archive", "Orders")}),
+            (", @SchemaName = N'dbo', @TableName = N'Orders',"
+             " @IndexName = N'IX_Orders_StatusCode'", ("IX_Orders_StatusCode",), {("dbo", "Orders")}),
+            (", @TableName = N'missing'", (), set()),
+        )
+        self.create_action_output()
+        for output, physical, scan, minimum, limit, scope in product(
+            (0, 1, 2), (0, 1), ("SAMPLED", "DETAILED"), (1, 1000), ("NULL", "1"), scopes,
+        ):
+            filters, inventory, stats_scope = scope
+            options = (
+                f", @OutputMode = {output}, @IncludePhysicalStats = {physical},"
+                f" @ScanMode = '{scan}', @MinLeafPages = {minimum}, @MaxPartitions = {limit}"
+                + filters
+            )
+            with self.subTest(options=options):
+                eligible = inventory if minimum == 1 else tuple(
+                    name for name in inventory if name == "PK_Orders"
+                )
+                selected = eligible if limit == "NULL" else eligible[:1]
+                results = self.sql(ASSESS + options)
+                if output == 0:
+                    [[coverage], indexes, stats, actions] = results
+                    self.assertEqual(coverage["InventoryPartitions"], len(inventory))
+                    self.assertEqual(coverage["EligiblePartitions"], len(eligible))
+                    self.assertEqual(coverage["SelectedPartitions"], len(selected))
+                    self.assertEqual(coverage["MeasuredPartitions"], len(selected) if physical else 0)
+                    self.assertEqual(coverage["ScanModeRequested"], scan if physical else None)
+                    self.assertCountEqual([row["IndexName"] for row in indexes], selected)
+                    self.assertEqual({(row["SchemaName"], row["TableName"]) for row in stats}, stats_scope)
+                    for row in indexes:
+                        self.assertEqual(row["PhysicalStatsStatus"],
+                                         "COLLECTED" if physical else "NOT REQUESTED")
+                elif output == 1:
+                    self.assertEqual(results, [])
+                    [actions] = self.sql("SELECT * FROM #AIMActionOutput; DELETE #AIMActionOutput;")
+                else:
+                    [actions] = results
+
+                if ("dbo", "Orders") in stats_scope:
+                    self.assert_stale_stats_candidate(actions)
+                else:
+                    self.assertEqual(actions, [])
+                for action in actions:
+                    if action["ObjectType"] == "INDEX":
+                        self.assertEqual(physical, 1)
+                        self.assertIn(action["ObjectName"], selected)
+
+    def test_standalone_secondary_opt_in(self):
+        for physical in (0, 1):
+            with self.subTest(physical=physical):
+                options = f", @IncludePhysicalStats = {physical}"
+                baseline = self.sql(ASSESS + options)
+                opted_in = self.sql(ASSESS + options + ", @AllowReadableSecondary = 1")
+                self.assertEqual(opted_in[0][0]["ReplicaRole"], "NOT IN AG")
+                self.assertEqual(opted_in[0][0]["MeasuredPartitions"],
+                                 baseline[0][0]["MeasuredPartitions"])
+                self.assertCountEqual(opted_in[3], baseline[3])
+
     def test_invalid_calls(self):
         for statement, number in (
             (ASSESS + ", @MinLeafPages = 0;", 50202),
+            (ASSESS + ", @MinLeafPages = NULL;", 50202),
             (ASSESS + ", @MaxPartitions = 0;", 50202),
             (ASSESS + ", @TargetDensity = 101;", 50202),
+            (ASSESS + ", @TargetDensity = 0;", 50202),
+            (ASSESS + ", @TargetDensity = NULL;", 50202),
             (ASSESS + ", @ScanMode = 'LIMITED';", 50202),
+            (ASSESS + ", @ScanMode = NULL;", 50202),
             (ASSESS + ", @OutputMode = 3;", 50202),
+            (ASSESS + ", @OutputMode = NULL;", 50202),
+            (ASSESS + ", @IncludePhysicalStats = NULL;", 50202),
+            (ASSESS + ", @AllowReadableSecondary = NULL;", 50202),
             (ASSESS + ", @OutputMode = 1;", 50206),
             (ASSESS.replace("YourDatabase", "master"), 50204),
             (ASSESS.replace("YourDatabase", "MissingDatabase"), 50204),
@@ -268,6 +345,57 @@ class AssessmentTests(unittest.TestCase):
             self.assert_stale_stats_candidate(actions)
         finally:
             self.sql("ALTER DATABASE YourDatabase SET READ_WRITE;")
+
+    def test_before_and_after_maintenance(self):
+        run_script(self.connection, ROOT / "tests/maintenance-scenario.sql")
+        assess = (
+            "EXEC DBMaintenance.dbo.AssessIndexMaintenance @DBName = N'MaintenanceScenario',"
+            " @MinLeafPages = 1, @ScanMode = 'DETAILED';"
+        )
+        snapshot = """
+            SELECT COUNT_BIG(*) AS rows, CHECKSUM_AGG(BINARY_CHECKSUM(*)) AS data_checksum
+            FROM dbo.Orders WITH (INDEX(PK_ScenarioOrders));
+
+            SELECT i.name, i.fill_factor, i.is_disabled, p.hobt_id, p.partition_id,
+                   d.in_row_data_page_count
+            FROM sys.indexes AS i
+            JOIN sys.partitions AS p ON p.object_id = i.object_id AND p.index_id = i.index_id
+            JOIN sys.dm_db_partition_stats AS d ON d.partition_id = p.partition_id
+            WHERE i.object_id = OBJECT_ID(N'dbo.Orders')
+            ORDER BY i.index_id, p.partition_number;
+
+            SELECT s.name, sp.last_updated, sp.rows, sp.rows_sampled, sp.modification_counter
+            FROM sys.stats AS s
+            CROSS APPLY sys.dm_db_stats_properties(s.object_id, s.stats_id) AS sp
+            WHERE s.object_id = OBJECT_ID(N'dbo.Orders')
+            ORDER BY s.stats_id;
+        """
+        before = self.sql(snapshot)
+        [_, [index], stats, actions] = self.sql(assess)
+        self.assertGreaterEqual(index["Fragmentation"], 30)
+        self.assertGreater(index["range_scan_count"], 0)
+        stale = next(row for row in stats if row["StatsName"] == "Scenario_Status")
+        self.assertEqual((stale["StatsRows"], stale["StatsModifications"]), (2000, 2000))
+        self.assertCountEqual([(row["ObjectName"], row["Action"]) for row in actions], [
+            ("PK_ScenarioOrders", "REVIEW INDEX MAINTENANCE"),
+            ("PK_ScenarioOrders", STATS_ACTION),
+            ("Scenario_Status", STATS_ACTION),
+        ])
+        self.assertEqual(self.sql(snapshot), before)
+
+        # The test, acting as the DBA, applies maintenance between assessments.
+        self.sql("""
+            ALTER INDEX PK_ScenarioOrders ON dbo.Orders REBUILD;
+            UPDATE STATISTICS dbo.Orders WITH FULLSCAN;
+        """)
+        after = self.sql(snapshot)
+        self.assertEqual(after[0], before[0])
+        [_, [index], stats, actions] = self.sql(assess)
+        self.assertLess(index["Fragmentation"], 30)
+        self.assertTrue(all(row["StatsRows"] == 4000 for row in stats))
+        self.assertTrue(all(row["StatsModifications"] == 0 for row in stats))
+        self.assertEqual(actions, [])
+        self.assertEqual(self.sql(snapshot), after)
 
 
 if __name__ == "__main__":
