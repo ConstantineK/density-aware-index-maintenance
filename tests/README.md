@@ -4,59 +4,61 @@ Use this suite to see what the assessment reports against a real SQL Server befo
 
 ## Run locally
 
-- Use x86-64 Linux with Docker or Podman and Python 3.12 with `venv`.
-- From the repository root, run `bash tests/run.sh`.
-- For Podman, run `CONTAINER_RUNTIME=podman bash tests/run.sh`.
-- To rerun one case, pass its Python test name. For example, run `bash tests/run.sh AssessmentTests.test_statistics_candidate_thresholds`.
+- Use x86-64 Linux with Docker or Podman and PowerShell 7.4 or later.
+- From the repository root, run `pwsh -NoProfile -File tests/Run-Tests.ps1`.
+- For Podman, add `-Runtime podman`.
+- To rerun one case, add a test name pattern such as `-TestName '*statistics thresholds*'`.
+- The runner uses Pester 5.7.1. If that version is absent, it downloads it from PowerShell Gallery into a temporary directory.
 - On a first run, the container engine may report that the pinned SQL Server image is missing locally and then download it. The tests wait for SQL Server to accept a login.
 
 ## Follow a test run
 
 ```mermaid
 flowchart TD
-    A["Run bash tests/run.sh locally or in GitHub Actions"]
-    B["Create a temporary Python environment and install the SQL Server driver"]
+    A["Run Run-Tests.ps1 locally or in GitHub Actions"]
+    B["Load pinned Pester and the SQL client bundled with PowerShell"]
     C["Start SQL Server 2025 on a random loopback port"]
     D["Create the administrative and fixture databases, then install the procedure"]
     E["Run README examples, parameter matrix, and regression tests"]
     F{"Did the run fail?"}
     G["Print recent SQL Server logs if a container started"]
-    H["Remove the container and temporary Python environment"]
+    H["Remove the container and temporary module files"]
     A --> B --> C --> D --> E --> F
     F -->|Yes| G --> H
     F -->|No| H
 ```
 
-- [run.sh](run.sh) handles setup and cleanup. It generates a temporary SQL password and starts a fresh server for the run.
+- [Run-Tests.ps1](Run-Tests.ps1) starts and cleans up the disposable server, runs Pester, and writes the Actions summary.
 - [setup.sql](setup.sql) creates an administrative database for the procedure and a separate target database with test tables, indexes, and statistics.
 - [behavior-scenarios.sql](behavior-scenarios.sql) creates a separate database for screening thresholds and partition selection. The sparse index uses about 320 MiB of leaf pages so both savings rules can reach their actual 128 MiB thresholds.
-- [test_assessment.py](test_assessment.py) uses Python's built-in `unittest` and a SQL Server driver to inspect every result set the procedure returns.
+- [Assessment.Tests.ps1](Assessment.Tests.ps1) names each Pester scenario. [SqlTestHelpers.ps1](SqlTestHelpers.ps1) manages SQL sessions and reads every result set, including empty reports.
 
 ## Test catalog
 
 ### Examples and collection scope
 
-- `test_readme_examples` reads SQL by section heading from the root README and checks the default, candidates-only, table-scoped, and metadata-only examples against fixture data. A new example needs an expectation or an explicit skip.
-- `test_parameter_matrix` covers 192 combinations of output mode, physical inspection, scan mode, minimum leaf pages, partition cap, and filter scope. It checks coverage, which indexes and statistics qualify, and how candidates are delivered.
-- `test_metadata_limits_and_index_filter` shows that a one-partition cap keeps the largest eligible partition and that an index-name filter leaves the statistics scope intact.
-- `test_empty_scope_reports_zero_coverage` checks that a filter matching nothing returns one coverage row with zero counts and three empty reports.
-- `test_partition_cap_selects_largest_partition` verifies that both partitions of one index are eligible and that a one-partition cap picks the partition with more leaf pages.
+- **Runs the standalone README examples by section** checks the default, candidates-only, table-scoped, and metadata-only examples against fixture data. A new example needs an expectation or an explicit skip.
+- **Runs the readable secondary README example (requires an AG replica)** appears as a skipped test in the Actions summary. The standalone README test still verifies that its SQL opts in to physical inspection.
+- **Preserves scope and output across 192 parameter combinations** crosses output mode, physical inspection, scan mode, minimum leaf pages, partition cap, and filter scope.
+- **Applies metadata limits without restricting statistics to an index** checks that an index-name filter leaves statistics scope intact.
+- **Reports zero coverage for a scope with no matches** expects one coverage row with zero counts and three empty reports.
+- **Caps selection at the largest partition of an index** checks that both partitions of a single index qualify and a cap of one picks the partition with more leaf pages.
 
 ### Estimates and maintenance outcomes
 
-- `test_density_estimates` calculates both packing estimates from the engine's measured page count and density. It verifies the additional savings and checks that a target below the measured density gives zero savings.
-- `test_density_and_fill_factor_actions_use_distinct_savings` checks that a sparse index qualifies under both density rules and that each action reports the right MiB and percentage.
-- `test_statistics_candidate_thresholds` checks both sides of the 1,000-modification floor, the 5% threshold, and the 100,000-modification override. Fixture checks confirm that each statistic actually reaches its intended boundary.
-- `test_before_and_after_maintenance` uses [maintenance-scenario.sql](maintenance-scenario.sql) to create a fragmented clustered index and stale statistics. It expects both kinds of candidate across all three output modes before the test rebuilds the index and refreshes statistics. It then expects an empty candidate list. It checks that assessment itself preserves table data, index metadata, and statistics state both times.
+- **Calculates density savings and clamps an already dense index** uses SQL Server's measured page count and density to verify both packing estimates and the zero-savings case.
+- **Reports distinct savings for density review and fill-factor review** checks that a sparse index qualifies under both rules and each action reports the right MiB and percentage.
+- **Applies the statistics thresholds at both sides of each boundary** checks the 1,000-modification floor, the 5% threshold, and the 100,000-modification override.
+- **Recommends maintenance before repair and preserves both target states** compares candidates across all three output modes and checks that the recommendations clear after the test rebuilds the index and refreshes statistics. It compares data, index metadata, and statistics state around each assessment. [Maintenance fixture](maintenance-scenario.sql)
 
 ### Deployment, output, and guardrails
 
-- `test_redeployment_alters_existing_procedure` replaces a stub definition on the existing procedure, checks that its object ID stays the same, and runs the restored procedure.
-- `test_output_mode_appends` calls mode 1 twice and checks that both batches reach the caller's temp table, the original row survives, and neither call emits a result set.
-- `test_invalid_calls` checks SQL Server error numbers for invalid parameters or database names, missing mode 1 output tables, and explicit or implicit transactions.
-- `test_caller_temp_table_is_preserved` checks that the procedure rejects a call when the caller owns a temp table with the same name and columns as an internal table. The caller's row survives.
-- `test_standalone_read_only_target` verifies physical inspection and statistics candidates against a read-only standalone database.
-- `test_standalone_secondary_opt_in` checks that setting the secondary opt-in flag on a standalone database preserves coverage and candidates with physical inspection enabled or disabled.
+- **Redeploys on the same procedure object** installs over a stub, confirms the object ID stays the same, and runs the restored procedure.
+- **Appends candidates twice and preserves the caller row** confirms mode 1 appends twice and emits no result sets.
+- **Rejects invalid arguments and transaction modes with documented errors** checks SQL Server error numbers for invalid inputs, missing mode 1 output tables, and explicit or implicit transactions.
+- **Preserves a caller temp table when its name collides** checks the rejection and confirms that the caller's row survives.
+- **Assesses a standalone read-only database** verifies physical inspection and statistics candidates on a read-only target.
+- **Keeps standalone results when the secondary opt-in is set** checks that scope and candidates stay the same with physical inspection enabled or disabled.
 
 ## When a test fails
 

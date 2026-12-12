@@ -18,4 +18,5 @@ jobs:
         with:
           persist-credentials: false
       - name: Run SQL Server integration tests
-        run: bash tests/run.sh
+        shell: pwsh
+        run: ./tests/Run-Tests.ps1

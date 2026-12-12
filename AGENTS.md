@@ -1,6 +1,6 @@
 # Reviewing the SQL Server assessment
 
-`dbo.AssessIndexMaintenance.sql` installs the assessment in a writable administrative database. Exercise the installed procedure on the SQL Server Database Engine against a separate target database in autocommit mode. Use `bash tests/run.sh` for the same SQL Server 2025 integration run as Ubuntu CI. Use disposable databases and synthetic data for reproductions.
+`dbo.AssessIndexMaintenance.sql` installs the assessment in a writable administrative database. Exercise the installed procedure on the SQL Server Database Engine against a separate target database in autocommit mode. Use `pwsh -NoProfile -File tests/Run-Tests.ps1` for the same SQL Server 2025 integration run as Ubuntu CI. Use disposable databases and synthetic data for reproductions.
 
 ## Procedure review
 
